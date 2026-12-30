@@ -74,6 +74,43 @@ class Workbench:
             audit(s, actor.username, "project.create", p.id, name=name, pattern=pattern)
             return p
 
+    def env_lock_reason(self, s, pid) -> str | None:
+        if s.scalars(select(Step).where(Step.project_id == pid, Step.attempts > 0).limit(1)).first():
+            return "Execution has started; environments are locked so migration evidence stays valid"
+        if s.scalars(select(Job).where(Job.project_id == pid, Job.status.in_(("QUEUED", "RUNNING"))).limit(1)).first():
+            return "A job is queued or running for this project"
+        return None
+
+    def update_project(self, actor: Actor, pid: int, name=None, client=None, owner=None, planned_date=None,
+                       source: dict | None = None, target: dict | None = None) -> Project:
+        """Descriptive fields are always editable. Environment changes are allowed only before execution starts and
+        invalidate everything derived from the old environments (assessment, plan, step approvals, simulated state)."""
+        import shutil
+        actor.require("configure")
+        with self.session() as s:
+            p = self._project(s, pid)
+            changes: dict = {}
+            for k, v in (("name", name), ("client", client), ("owner", owner), ("planned_date", planned_date)):
+                if v is not None and v != getattr(p, k):
+                    changes[k] = [getattr(p, k), v]; setattr(p, k, v)
+            envs = [(side, new) for side, new in (("source", source), ("target", target)) if new is not None and new != getattr(p, side)]
+            if envs:
+                reason = self.env_lock_reason(s, pid)
+                if reason: raise GateError(reason)
+                now = utcnow().isoformat()
+                for side, new in envs:
+                    changes[side] = [getattr(p, side), new]; setattr(p, side, new)
+                    shutil.rmtree(Path(self.state_dir) / f"p{p.id}_{side}", ignore_errors=True)  # new simulated profile must apply
+                s.execute(delete(Step).where(Step.project_id == pid))
+                floors = dict(p.settings.get("approval_floor", {}))
+                for d in self.cfg["migration_patterns"]["patterns"][p.pattern]["steps"]:
+                    if d.get("requires_approval"): floors[f"step:{d['key']}"] = now
+                p.settings = {**p.settings, "approval_floor": floors, "env_changed_at": now}
+                p.status = "DRAFT"
+            if changes:
+                audit(s, actor.username, "project.update", pid, changed=sorted(changes), diff=changes)
+            return p
+
     def update_settings(self, actor: Actor, pid: int, **kv):
         actor.require("configure")
         with self.session() as s:
@@ -123,10 +160,21 @@ class Workbench:
                 out.setdefault(c.side, {})[c.name] = c.status
         return out
 
+    def _discovery_fresh(self, s, pid, since: str) -> bool:
+        for side in ("source", "target"):
+            r = s.scalars(select(Inventory).where(Inventory.project_id == pid, Inventory.side == side)
+                          .order_by(Inventory.id.desc()).limit(1)).first()
+            if not r or r.collected_at.isoformat() < since: return False
+        c = s.scalars(select(Connectivity).where(Connectivity.project_id == pid).order_by(Connectivity.id.desc()).limit(1)).first()
+        return bool(c and c.ts.isoformat() >= since)
+
     def assess(self, actor: Actor, pid: int) -> ReadinessRun:
         actor.require("assess")
         with self.session() as s:
             p = self._project(s, pid)
+            chg = p.settings.get("env_changed_at")
+            if chg and not self._discovery_fresh(s, pid, chg):
+                raise GateError("Environment details changed: run connectivity and inventory collection before assessing")
             src, tgt = self._latest_inv(s, pid, "source"), self._latest_inv(s, pid, "target")
             findings = evaluate_compatibility(src, self.cfg["compatibility"]) if src else []
             s.add(CompatRun(project_id=pid, findings=findings))
@@ -156,6 +204,10 @@ class Workbench:
         p = self._project(s, pid)
         r = s.scalars(select(ReadinessRun).where(ReadinessRun.project_id == pid).order_by(ReadinessRun.id.desc()).limit(1)).first()
         if not r: return {"allowed": False, "status": None, "reason": "No readiness assessment has been run"}
+        chg = p.settings.get("env_changed_at")
+        if chg and r.created_at.isoformat() < chg:
+            return {"allowed": False, "status": None, "stale": True,
+                    "reason": "Environment details changed after the last assessment; re-run discovery and assessment"}
         if r.status == "GREEN": return {"allowed": True, "status": "GREEN", "reason": "", "score": r.score}
         if r.status == "AMBER":
             ok = self._valid_approval(s, p, "readiness_amber", after=r.created_at)
@@ -336,6 +388,8 @@ class Workbench:
         if a == "export_snapshot":
             return {"message": f"Snapshot {self._snap(p)} exported", **src.export_snapshot(self._snap(p))}
         if a == "transfer_snapshot":
+            if hasattr(tgt, "copy_snapshot_from"):  # live target: Oracle's copySnapshotFromInstance, run against the target
+                return {"message": "Snapshot copied to target", **tgt.copy_snapshot_from(src, self._snap(p))}
             work = Path(self.state_dir) / "transfer" / f"p{p.id}"
             path = src.download_snapshot(self._snap(p), str(work))
             return {"message": "Snapshot transferred", "path": path, **tgt.upload_snapshot(path)}

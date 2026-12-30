@@ -15,7 +15,12 @@ class EnvConfig(BaseModel):
     profile: Literal["clean", "issues", "empty_target"] | None = None
     user: str = ""
     identity_domain: str = ""
-    password_file_env: str = ""
+    password_file_env: str = ""   # EPM Automate: env var holding the path of an encrypted .epw file
+    secret_env: str = ""          # REST: env var holding the service-account password or an OAuth 2 access token
+    auth_scheme: Literal["basic", "bearer"] = "basic"
+    application: str = ""         # Planning application name (needed if the environment has more than one)
+    plan_type: str = ""           # plan type whose dimensions are counted
+    base_snapshot: str = ""       # existing snapshot repeat-exported as the migration snapshot (default "Artifact Snapshot")
     faults: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("profile", mode="before")
@@ -26,13 +31,20 @@ class EnvConfig(BaseModel):
     @model_validator(mode="after")
     def _live(self):
         if self.connector == "live":
-            if not (self.url.startswith("https://") and self.user and self.password_file_env):
-                raise ValueError("live connector requires https url, user and password_file_env")
+            if not (self.url.startswith("https://") and self.user and self.password_file_env and self.secret_env):
+                raise ValueError("live connector requires https url, user, password_file_env and secret_env")
             if self.faults or self.profile:
                 raise ValueError("faults/profile are only for the simulated connector")
             # Only EPM_* names: a user must not be able to point the connector at DATABASE_URL, JWT_SECRET, etc.
             if not re.fullmatch(r"EPM_[A-Z0-9_]{1,60}", self.password_file_env):
                 raise ValueError("password_file_env must be an environment variable name like EPM_SOURCE_PWF (EPM_ prefix, A-Z 0-9 _)")
+            if not re.fullmatch(r"EPM_[A-Z0-9_]{1,60}", self.secret_env):
+                raise ValueError("secret_env must be an environment variable name like EPM_SOURCE_SECRET (EPM_ prefix, A-Z 0-9 _)")
+            if self.secret_env == self.password_file_env:
+                raise ValueError("secret_env and password_file_env must be different variables")
+            for f in ("application", "plan_type", "base_snapshot"):
+                if getattr(self, f) and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_ .\-]{0,79}", getattr(self, f)):
+                    raise ValueError(f"{f} contains unsupported characters")
             if not re.fullmatch(r"[A-Za-z0-9._@\-]{1,100}", self.user):
                 raise ValueError("user contains unsupported characters")
             if self.identity_domain and not re.fullmatch(r"[A-Za-z0-9._\-]{1,100}", self.identity_domain):
@@ -50,6 +62,16 @@ class ProjectCreate(BaseModel):
     source: EnvConfig
     target: EnvConfig
     settings: "SettingsPatch" = Field(default_factory=lambda: SettingsPatch())
+
+
+class ProjectUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    client: str | None = None
+    owner: str | None = None
+    planned_date: str | None = None
+    source: EnvConfig | None = None
+    target: EnvConfig | None = None
 
 
 class DemoRequest(BaseModel):

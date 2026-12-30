@@ -41,7 +41,7 @@ def create_app(settings: Settings | None = None, jwks_client=None) -> FastAPI:
         yield
         app.state.runner.shutdown()
 
-    app = FastAPI(title="Oracle EPM Migration Workbench API", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="Oracle EPM Migration Workbench API", version="0.5.0", lifespan=lifespan)
     app.state.settings = settings
     app.state.auth = OidcAuth(settings, jwks_client) if settings.auth_mode == "oidc" else DevAuth(settings)
     import os

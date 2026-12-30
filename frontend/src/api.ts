@@ -48,6 +48,7 @@ export const api = {
   me: () => json<T.Me>("/api/me"),
   projects: () => json<T.Project[]>("/api/projects"),
   createProject: (body: T.ProjectInput) => post<T.Project>("/api/projects", body),
+  updateProject: (id: number, body: T.ProjectUpdate) => json<T.Project>(`/api/projects/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
   demo: (scenario: "clean" | "issues") => post<T.Project>("/api/projects/demo", { scenario }),
   project: (id: number) => json<T.ProjectDetail>(`/api/projects/${id}`),
   patchSettings: (id: number, body: T.Settings) => json<T.Project>(`/api/projects/${id}/settings`, { method: "PATCH", body: JSON.stringify(body) }),

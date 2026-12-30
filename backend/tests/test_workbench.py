@@ -245,3 +245,22 @@ def test_no_secrets_stored(wb):
     pid = make(wb)
     blob = json.dumps([wb.get_project(pid).source, wb.get_project(pid).target]).lower()
     assert "password" not in blob
+
+
+def test_transfer_uses_copy_from_instance_when_target_supports_it(wb):
+    """Live targets move snapshots with copySnapshotFromInstance; download/upload must not be called."""
+    pid = make(wb)
+    real = wb._connector
+    seen = {}
+
+    class LiveLikeTarget:
+        def __init__(self, inner): self._i = inner
+        def __getattr__(self, n): return getattr(self._i, n)
+        def copy_snapshot_from(self, source, name): seen["args"] = (source, name); return {"copied": name}
+        def upload_snapshot(self, path): raise AssertionError("upload_snapshot must not be used")
+
+    wb._connector = lambda p, side: LiveLikeTarget(real(p, side)) if side == "target" else real(p, side)
+    wb.generate_plan(OP, pid)
+    res = wb.run_all(OP, pid)
+    st = {s.key: s for s in wb.steps(pid)}["transfer_snapshot"]
+    assert st.state == "COMPLETE" and seen["args"][1] == f"EPMWB_{pid}"

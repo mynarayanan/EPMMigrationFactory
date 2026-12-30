@@ -2,7 +2,7 @@ export type Role = "operator" | "approver" | "admin";
 export interface Me { username: string; roles: Role[]; can: Record<"create_project" | "configure" | "assess" | "execute" | "approve", boolean>; }
 export interface AppConfig { auth_mode: "dev" | "oidc"; demo_enabled: boolean; env: string; epm_host_suffixes: string[]; }
 export type GateStatus = "GREEN" | "AMBER" | "RED";
-export interface Gate { allowed: boolean; status: GateStatus | null; reason: string; score?: number; }
+export interface Gate { allowed: boolean; status: GateStatus | null; reason: string; score?: number; stale?: boolean; }
 export interface Project {
   id: number; name: string; client: string; pattern: string; owner: string; planned_date: string; status: string;
   paused: boolean; created_by: string; created_at: string; source: Record<string, unknown>; target: Record<string, unknown>;
@@ -14,10 +14,10 @@ export interface Settings {
 }
 export type PhaseState = "PENDING" | "ACTIVE" | "DONE" | "FAILED";
 export interface Phase { key: string; label: string; state: PhaseState; }
-export interface ProjectDetail { project: Project; gate: Gate; lifecycle: Phase[]; readiness: { score: number; status: GateStatus } | null; }
+export interface ProjectDetail { project: Project; gate: Gate; lifecycle: Phase[]; env_lock_reason: string | null; readiness: { score: number; status: GateStatus } | null; }
 export interface Check { id: string; passed: boolean; critical: boolean; detail: string; }
 export interface Readiness {
-  score: number; status: GateStatus; blockers: string[]; assessed_at: string; gate: Gate;
+  score: number; status: GateStatus; blockers: string[]; assessed_at: string; gate: Gate; stale: boolean;
   categories: Record<string, { weight: number; score: number; checks: Check[] }>;
 }
 export interface Finding { artifact: string; detail: string; status: string; action: string; group: string; }
@@ -40,8 +40,10 @@ export interface Inventory { product: string; version: string; application: stri
 export interface EnvInput {
   connector: "mock" | "live"; url: string; version: string; profile: "clean" | "issues" | "empty_target" | "";
   user: string; identity_domain: string; password_file_env: string;
+  secret_env: string; auth_scheme: "basic" | "bearer"; application: string; plan_type: string; base_snapshot: string;
 }
 export interface ProjectInput {
   name: string; client: string; owner: string; planned_date: string; pattern: string; source: EnvInput; target: EnvInput;
   settings: Settings;
 }
+export interface ProjectUpdate { name?: string; client?: string; owner?: string; planned_date?: string; source?: EnvInput; target?: EnvInput; }

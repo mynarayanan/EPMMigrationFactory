@@ -37,6 +37,10 @@ def wb(request: Request): return request.app.state.wb
 def runner(request: Request): return request.app.state.runner
 
 
+def _env_dict(env: S.EnvConfig) -> dict:
+    return {**env.model_dump(exclude_defaults=True), "connector": env.connector}
+
+
 def _project_out(p) -> dict:
     d = S.ProjectOut.model_validate(p).model_dump(mode="json")
     d["settings"] = {k: v for k, v in p.settings.items() if k != "approval_floor"}
@@ -57,7 +61,7 @@ def _lifecycle(w, pid) -> list[dict]:
         if all(x in ("COMPLETE", "SKIPPED") for x in sts): return "DONE"
         if any(x in ("RUNNING", "READY", "AWAITING_APPROVAL") or x in ("COMPLETE", "SKIPPED") for x in sts): return "ACTIVE"
         return "PENDING"
-    readiness = "PENDING" if not rr else ("DONE" if g["allowed"] else "FAILED")
+    readiness = "PENDING" if (not rr or g["status"] is None) else ("DONE" if g["allowed"] else "FAILED")
     return [
         {"key": "discovery", "label": "Discovery", "state": "DONE" if has_inv else "ACTIVE"},
         {"key": "readiness", "label": "Readiness gate", "state": readiness if has_inv else "PENDING"},
@@ -94,7 +98,8 @@ def list_projects(w=Depends(wb), actor: Actor = Depends(get_actor)):
     out = []
     for p in w.list_projects():
         rr = w.latest_readiness(p.id)
-        out.append({**_project_out(p), "readiness": None if not rr else {"score": rr.score, "status": rr.status}})
+        stale = bool(rr) and w.gate(p.id).get("stale")
+        out.append({**_project_out(p), "readiness": None if (not rr or stale) else {"score": rr.score, "status": rr.status}})
     return out
 
 
@@ -103,9 +108,7 @@ def create_project(body: S.ProjectCreate, request: Request, w=Depends(wb), actor
     actor.require("create_project")
     for env in (body.source, body.target):
         if env.connector == "live": check_live_host(env.url, request.app.state.settings.epm_host_suffixes)
-    p = w.create_project(actor, body.name, {**body.source.model_dump(exclude_defaults=True), "connector": body.source.connector},
-                         {**body.target.model_dump(exclude_defaults=True), "connector": body.target.connector},
-                         body.client, body.owner, body.planned_date, body.pattern, body.settings.model_dump(exclude_none=True))
+    p = w.create_project(actor, body.name, _env_dict(body.source), _env_dict(body.target), body.client, body.owner, body.planned_date, body.pattern, body.settings.model_dump(exclude_none=True))
     return _project_out(p)
 
 
@@ -117,9 +120,20 @@ def create_demo(body: S.DemoRequest, request: Request, w=Depends(wb), actor: Act
 
 @router.get("/projects/{pid}")
 def get_project(pid: int, w=Depends(wb), actor: Actor = Depends(get_actor)):
-    p = w.get_project(pid); rr = w.latest_readiness(pid)
-    return {"project": _project_out(p), "gate": w.gate(pid), "lifecycle": _lifecycle(w, pid),
-            "readiness": None if not rr else {"score": rr.score, "status": rr.status}}
+    p = w.get_project(pid); rr = w.latest_readiness(pid); g = w.gate(pid)
+    with w.session() as s: lock = w.env_lock_reason(s, pid)
+    return {"project": _project_out(p), "gate": g, "lifecycle": _lifecycle(w, pid), "env_lock_reason": lock,
+            "readiness": None if (not rr or g.get("stale")) else {"score": rr.score, "status": rr.status}}
+
+
+@router.patch("/projects/{pid}")
+def update_project(pid: int, body: S.ProjectUpdate, request: Request, w=Depends(wb), actor: Actor = Depends(get_actor)):
+    actor.require("configure")
+    for env in (body.source, body.target):
+        if env is not None and env.connector == "live": check_live_host(env.url, request.app.state.settings.epm_host_suffixes)
+    p = w.update_project(actor, pid, body.name, body.client, body.owner, body.planned_date,
+                         None if body.source is None else _env_dict(body.source), None if body.target is None else _env_dict(body.target))
+    return _project_out(p)
 
 
 @router.patch("/projects/{pid}/settings")
@@ -163,8 +177,9 @@ def assess(pid: int, w=Depends(wb), actor: Actor = Depends(get_actor)):
 @router.get("/projects/{pid}/readiness")
 def get_readiness(pid: int, w=Depends(wb), actor: Actor = Depends(get_actor)):
     w.get_project(pid); r = w.latest_readiness(pid)
-    return None if not r else {"score": r.score, "status": r.status, "categories": r.categories,
-                               "blockers": r.blockers, "assessed_at": r.created_at, "gate": w.gate(pid)}
+    g = w.gate(pid)
+    return None if not r else {"score": r.score, "status": r.status, "categories": r.categories, "blockers": r.blockers,
+                               "assessed_at": r.created_at, "gate": g, "stale": bool(g.get("stale"))}
 
 
 @router.get("/projects/{pid}/compatibility")

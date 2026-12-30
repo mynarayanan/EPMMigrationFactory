@@ -28,19 +28,20 @@ export function ReadinessTab({ pid, detail }: TabProps) {
     <div className="stack">
       <div className="row spread">
         <div className="row" style={{ gap: 28 }}>
-          {r ? <div><div className="score">{r.score}<small> / 100</small></div><div style={{ marginTop: 8 }}><Pill value={r.status} /></div></div>
-             : <Empty>No assessment yet.</Empty>}
+          {r && !r.stale ? <div><div className="score">{r.score}<small> / 100</small></div><div style={{ marginTop: 8 }}><Pill value={r.status} /></div></div>
+             : <Empty>{r?.stale ? "Previous result discarded." : "No assessment yet."}</Empty>}
         </div>
         <button className="btn" disabled={!me?.can.assess} onClick={discover}>Run discovery &amp; assessment</button>
       </div>
 
+      {r?.stale && <div className="alert warn"><b>This assessment is out of date.</b> Environment details changed after it was run. Run discovery and assessment again.</div>}
       {r?.blockers.map((b) => <div key={b} className="alert"><b>Critical gate failed.</b> {b}</div>)}
       {r?.status === "AMBER" && !r.gate.allowed && (
         <div className="alert warn row spread"><span>AMBER: remediation must be explicitly accepted before migration can proceed.</span>
           <button className="btn small" disabled={!me?.can.approve} onClick={() => act(() => api.approve(pid, "readiness_amber", "Accepted"), "Acceptance recorded")}>Accept as approver</button></div>
       )}
 
-      {r && (
+      {r && !r.stale && (
         <table aria-label="Readiness categories">
           <thead><tr><th>Category</th><th>Weight</th><th>Score</th><th style={{ width: "30%" }} /><th>Checks</th></tr></thead>
           <tbody>
@@ -84,7 +85,7 @@ export function EnvironmentsTab({ pid, detail }: TabProps) {
         <tbody>{(["source", "target"] as const).map((side) => { const e = detail.project[side] as Record<string, string>; return (
           <tr key={side}><td>{side}</td><td>{e.connector === "live" ? "Oracle Cloud EPM (live)" : "Simulated"}</td>
             <td>{e.url || e.profile || "—"}</td><td>{e.user || "—"}{e.identity_domain ? ` @ ${e.identity_domain}` : ""}</td>
-            <td className="muted">{e.password_file_env ? `env: ${e.password_file_env}` : "—"}</td></tr>); })}</tbody></table>
+            <td className="muted">{e.password_file_env ? `pwf: ${e.password_file_env}` : "—"}{e.secret_env ? ` · rest: ${e.secret_env}` : ""}</td></tr>); })}</tbody></table>
       <h3>Connectivity</h3>
       {conn.data?.length ? (
         <table><thead><tr><th>Side</th><th>Check</th><th>Status</th><th>Detail</th></tr></thead>

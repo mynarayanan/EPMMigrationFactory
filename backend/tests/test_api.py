@@ -273,3 +273,212 @@ def test_spa_static_serving(tmp_path):
         assert c.get("/a.js").text == "x=1"
         assert "nope" not in c.get("/../secret.txt").text and "nope" not in c.get("/%2e%2e/secret.txt").text
         assert c.get("/api/nothing").status_code in (401, 404)
+
+
+@pytest.mark.parametrize("value", ["https://app.example.com", "https://app.example.com/", " https://x.com , https://app.example.com/ "])
+def test_cors_tolerates_trailing_slash_and_spaces(tmp_path, monkeypatch, value):
+    monkeypatch.setenv("CORS_ORIGINS", value); monkeypatch.setenv("DEV_PASSWORD", PW)
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path/'c.db'}"); monkeypatch.setenv("EPM_MOCK_STATE_DIR", str(tmp_path / "m"))
+    with TestClient(create_app()) as c:
+        r = c.options("/api/auth/login", headers={"Origin": "https://app.example.com", "Access-Control-Request-Method": "POST",
+                                                  "Access-Control-Request-Headers": "content-type"})
+        assert r.status_code == 200 and r.headers["access-control-allow-origin"] == "https://app.example.com"
+
+
+def test_cors_blocks_unlisted_origin(tmp_path, monkeypatch):
+    monkeypatch.setenv("CORS_ORIGINS", "https://app.example.com"); monkeypatch.setenv("DEV_PASSWORD", PW)
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path/'c.db'}"); monkeypatch.setenv("EPM_MOCK_STATE_DIR", str(tmp_path / "m"))
+    with TestClient(create_app()) as c:
+        r = c.options("/api/auth/login", headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "POST"})
+        assert "access-control-allow-origin" not in r.headers
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("postgres://u:p@h:5432/d", "postgresql+psycopg2://u:p@h:5432/d"),
+    ("postgresql://u:p@h/d", "postgresql+psycopg2://u:p@h/d"),
+    ('"postgresql://u:p@h/d" ', "postgresql+psycopg2://u:p@h/d"),
+    ("postgresql+psycopg2://u:p@h/d", "postgresql+psycopg2://u:p@h/d"),
+    ("sqlite:///x.db", "sqlite:///x.db"), ("", "")])
+def test_database_url_normalised(raw, expected):
+    from api.settings import normalize_db_url
+    assert normalize_db_url(raw) == expected
+
+
+# ---------- create-project hardening
+LIVE = {"connector": "live", "url": "https://acme-test.epm.us-phoenix-1.ocs.oraclecloud.com", "user": "svc.migration",
+        "password_file_env": "EPM_SOURCE_PWF", "secret_env": "EPM_SOURCE_SECRET", "identity_domain": "idcs-acme"}
+MOCK_T = {"connector": "mock", "profile": "empty_target"}
+
+
+def create(c, h, source, target=MOCK_T, **extra):
+    return c.post("/api/projects", json={"name": "P", "source": source, "target": target, **extra}, headers=h["olivia"])
+
+
+def test_live_project_can_be_created_and_is_stored_without_secrets(client, H):
+    r = create(client, H, LIVE, client="Acme", owner="olivia", planned_date="2026-12-01")
+    assert r.status_code == 201, r.text
+    src = r.json()["source"]
+    assert src["connector"] == "live" and src["password_file_env"] == "EPM_SOURCE_PWF" and "password" not in str(src).lower().replace("password_file_env", "")
+
+
+@pytest.mark.parametrize("env", ["DATABASE_URL", "JWT_SECRET", "epm_lower", "EPM_", "EPM_X;rm", "EPM_SOURCE_PWF"])
+def test_secret_env_must_be_epm_prefixed_and_distinct(client, H, env):
+    assert create(client, H, {**LIVE, "secret_env": env}).status_code == 422
+
+
+@pytest.mark.parametrize("field,val", [("application", "../x"), ("plan_type", "a/b"), ("base_snapshot", "x;y"), ("auth_scheme", "digest")])
+def test_live_rest_options_validated(client, H, field, val):
+    assert create(client, H, {**LIVE, field: val}).status_code == 422
+
+
+def test_live_rest_options_round_trip(client, H):
+    r = create(client, H, {**LIVE, "application": "Vision", "plan_type": "Plan1", "auth_scheme": "bearer", "base_snapshot": "Artifact Snapshot"})
+    assert r.status_code == 201 and r.json()["source"]["application"] == "Vision" and r.json()["source"]["auth_scheme"] == "bearer"
+
+
+@pytest.mark.parametrize("env", ["DATABASE_URL", "JWT_SECRET", "epm_lower", "EPM_", "EPM_X Y", "EPM_$(id)", "PATH"])
+def test_password_file_env_must_be_epm_prefixed(client, H, env):
+    assert create(client, H, {**LIVE, "password_file_env": env}).status_code == 422
+
+
+@pytest.mark.parametrize("url", [
+    "http://acme.oraclecloud.com", "https://169.254.169.254", "https://10.0.0.5", "https://localhost", "https://evil.example.com",
+    "https://acme.oraclecloud.com.evil.com", "https://u:p@acme.oraclecloud.com", "https://acme.oraclecloud.com:8443",
+    "https://[::1]", "https://oraclecloud.com.attacker.io"])
+def test_live_url_ssrf_guard(client, H, url):
+    assert create(client, H, {**LIVE, "url": url}).status_code == 422
+
+
+def test_live_rejects_faults_user_injection_and_unknown_fields(client, H):
+    assert create(client, H, {**LIVE, "faults": {"auth_fail": True}}).status_code == 422
+    assert create(client, H, {**LIVE, "user": "a b;rm -rf"}).status_code == 422
+    assert create(client, H, {**LIVE, "extra_field": 1}).status_code == 422
+
+
+def test_create_settings_are_restricted_to_known_fields(client, H):
+    assert create(client, H, {"connector": "mock", "profile": "clean"}, settings={"approval_floor": {"x": "2999"}}).status_code == 422
+    ok = create(client, H, {"connector": "mock", "profile": "clean"}, settings={"rollback_plan": "restore snapshot", "data_scope": "full"})
+    assert ok.status_code == 201 and ok.json()["settings"]["rollback_plan"] == "restore snapshot"
+
+
+def test_host_suffix_allow_list_is_configurable_and_exposed(tmp_path):
+    with TestClient(create_app(settings(tmp_path, epm_host_suffixes=(".corp-epm.example.com",)))) as c:
+        h = {"Authorization": f"Bearer {c.post('/api/auth/login', json={'username': 'olivia', 'password': PW}).json()['access_token']}"}
+        assert c.get("/api/config").json()["epm_host_suffixes"] == [".corp-epm.example.com"]
+        body = lambda u: {"name": "P", "source": {**LIVE, "url": u}, "target": MOCK_T}
+        assert c.post("/api/projects", json=body("https://a.corp-epm.example.com"), headers=h).status_code == 201
+        assert c.post("/api/projects", json=body("https://a.oraclecloud.com"), headers=h).status_code == 422
+
+
+def test_approver_cannot_create_even_with_valid_body(client, H):
+    r = client.post("/api/projects", json={"name": "P", "source": LIVE, "target": MOCK_T}, headers=H["alan"])
+    assert r.status_code == 403
+
+
+def test_form_style_payload_with_blank_profile_is_accepted_for_live(client, H):
+    """Regression: the UI sends profile "" for live environments; this used to be a 422."""
+    r = create(client, H, {**LIVE, "profile": "", "version": ""}, target={**MOCK_T, "url": "", "user": "", "password_file_env": "", "secret_env": ""})
+    assert r.status_code == 201, r.text
+    assert "profile" not in r.json()["source"] or not r.json()["source"]["profile"]
+
+
+# ---------- project editing
+def patch(c, h, pid, body, who="olivia"):
+    return c.patch(f"/api/projects/{pid}", json=body, headers=h[who])
+
+
+def discover(c, h, pid):
+    c.post(f"/api/projects/{pid}/connectivity", headers=h["olivia"]); c.post(f"/api/projects/{pid}/inventory", headers=h["olivia"])
+    return c.post(f"/api/projects/{pid}/assess", headers=h["olivia"]).json()
+
+
+def test_descriptive_fields_editable_without_invalidating_anything(client, H):
+    pid = demo(client, H)
+    r = patch(client, H, pid, {"name": "Renamed", "client": "NewCo", "owner": "amy", "planned_date": "2027-01-15"})
+    assert r.status_code == 200 and r.json()["name"] == "Renamed" and r.json()["planned_date"] == "2027-01-15"
+    d = client.get(f"/api/projects/{pid}", headers=H["olivia"]).json()
+    assert d["gate"]["allowed"] and d["readiness"]["status"] == "GREEN"          # untouched
+    aud = client.get(f"/api/projects/{pid}/audit", headers=H["olivia"]).json()["entries"]
+    upd = next(e for e in aud if e["action"] == "project.update")
+    assert upd["details"]["changed"] == ["client", "name", "owner", "planned_date"]
+
+
+def test_noop_edit_writes_no_audit_entry(client, H):
+    pid = demo(client, H)
+    before = len(client.get(f"/api/projects/{pid}/audit", headers=H["olivia"]).json()["entries"])
+    assert patch(client, H, pid, {"name": client.get(f"/api/projects/{pid}", headers=H["olivia"]).json()["project"]["name"]}).status_code == 200
+    assert len(client.get(f"/api/projects/{pid}/audit", headers=H["olivia"]).json()["entries"]) == before
+
+
+def test_environment_change_invalidates_assessment_and_forces_rediscovery(client, H):
+    pid = demo(client, H)
+    client.post(f"/api/projects/{pid}/plan", headers=H["olivia"])
+    assert patch(client, H, pid, {"source": {"connector": "mock", "profile": "issues", "version": "25.09"}}).status_code == 200
+    d = client.get(f"/api/projects/{pid}", headers=H["olivia"]).json()
+    assert d["gate"]["allowed"] is False and d["gate"]["stale"] and d["readiness"] is None
+    assert [x for x in d["lifecycle"] if x["key"] == "readiness"][0]["state"] == "PENDING"
+    assert client.get(f"/api/projects/{pid}/steps", headers=H["olivia"]).json() == []            # plan discarded
+    assert client.get(f"/api/projects/{pid}/readiness", headers=H["olivia"]).json()["stale"] is True
+    # cannot re-assess on stale evidence, and cannot plan/execute
+    r = client.post(f"/api/projects/{pid}/assess", headers=H["olivia"])
+    assert r.status_code == 409 and "run connectivity and inventory" in r.json()["detail"]
+    assert client.post(f"/api/projects/{pid}/plan", headers=H["olivia"]).status_code == 409
+    # after fresh discovery the NEW profile (compatibility issues) is what gets assessed -> proves simulated state was reset
+    res = discover(client, H, pid)
+    assert res["status"] == "RED" and any("no_blocking_artifacts" in b for b in res["blockers"])
+    assert client.get(f"/api/projects/{pid}/readiness", headers=H["olivia"]).json()["stale"] is False
+
+
+def test_partial_discovery_is_not_enough(client, H):
+    pid = demo(client, H)
+    patch(client, H, pid, {"target": {"connector": "mock", "profile": "empty_target", "version": "25.11"}})
+    client.post(f"/api/projects/{pid}/connectivity", headers=H["olivia"])           # connectivity only, no inventory
+    assert client.post(f"/api/projects/{pid}/assess", headers=H["olivia"]).status_code == 409
+    client.post(f"/api/projects/{pid}/inventory", headers=H["olivia"])
+    assert client.post(f"/api/projects/{pid}/assess", headers=H["olivia"]).json()["status"] == "GREEN"
+
+
+def test_stale_step_approval_does_not_survive_an_environment_change(client, H):
+    pid = demo(client, H)
+    client.post(f"/api/projects/{pid}/plan", headers=H["olivia"])
+    wait_job(client, client.post(f"/api/projects/{pid}/execute", json={"mode": "all"}, headers=H["olivia"]).json()["id"], H["olivia"])
+    assert client.post(f"/api/projects/{pid}/approvals", json={"subject": "step:import_snapshot"}, headers=H["alan"]).status_code == 201
+    # execution has started -> environments locked, nothing invalidated
+    assert patch(client, H, pid, {"target": {"connector": "mock", "profile": "empty_target", "version": "26.01"}}).status_code == 409
+
+
+def test_old_approvals_are_voided_when_a_never_executed_plan_is_rebuilt(client, H):
+    """Approve before any step ran (allowed), change environment, rebuild: the approval must not carry over."""
+    from core.models import Step
+    pid = demo(client, H)
+    client.post(f"/api/projects/{pid}/plan", headers=H["olivia"])
+    assert client.post(f"/api/projects/{pid}/approvals", json={"subject": "step:import_snapshot"}, headers=H["alan"]).status_code == 201
+    patch(client, H, pid, {"target": {"connector": "mock", "profile": "empty_target", "version": "25.12"}})
+    discover(client, H, pid)
+    client.post(f"/api/projects/{pid}/plan", headers=H["olivia"])
+    with client.app.state.wb.session() as s:
+        wbk = client.app.state.wb
+        assert wbk._valid_approval(s, wbk._project(s, pid), "step:import_snapshot") is None
+    steps = {x["key"]: x for x in client.get(f"/api/projects/{pid}/steps", headers=H["olivia"]).json()}
+    assert steps["backup_source"]["state"] == "READY" and steps["import_snapshot"]["state"] == "BLOCKED"
+
+
+def test_edit_blocked_while_job_active_and_for_wrong_roles(client, H):
+    from core.models import Job
+    pid = demo(client, H)
+    env = {"connector": "mock", "profile": "issues", "version": "25.09"}
+    assert patch(client, H, pid, {"source": env}, who="alan").status_code == 403
+    with client.app.state.wb.session() as s: s.add(Job(project_id=pid, mode="all", actor="x", status="RUNNING"))
+    r = patch(client, H, pid, {"source": env})
+    assert r.status_code == 409 and "job" in r.json()["detail"]
+    assert patch(client, H, pid, {"name": "still ok while job runs"}).status_code == 200      # descriptive edits are harmless
+
+
+def test_edit_applies_the_same_environment_guards_as_create(client, H):
+    pid = demo(client, H)
+    for bad in ({**LIVE, "url": "https://169.254.169.254"}, {**LIVE, "password_file_env": "DATABASE_URL"}, {**LIVE, "url": "https://evil.example.com"}):
+        assert patch(client, H, pid, {"source": bad}).status_code == 422
+    assert patch(client, H, pid, {"settings": {"remediation_approved": True}}).status_code == 422     # no side door
+    assert patch(client, H, pid, {"name": ""}).status_code == 422
+    assert patch(client, H, 9999, {"name": "x"}).status_code == 404
+    assert patch(client, H, pid, {"source": LIVE}).status_code == 200                                      # valid live edit is fine
